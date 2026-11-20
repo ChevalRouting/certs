@@ -683,3 +683,43 @@ func TestSharedCacheServesCertificatesIssuedElsewhere(t *testing.T) {
 		t.Fatalf("status does not report the shared certificate: %+v", status.Certificates)
 	}
 }
+
+func TestIssuanceHoldsTheLock(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "issued.crt"), filepath.Join(dir, "issued.key")
+	if err := EnsureSelfSigned(certPath, keyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	certPEM, _ := os.ReadFile(certPath)
+	keyPEM, _ := os.ReadFile(keyPath)
+	cache := memoryCache{"shared.example.org": append(keyPEM, certPEM...)}
+	locked, unlocked := 0, 0
+	lock := func(context.Context) (func(), error) {
+		locked++
+		return func() { unlocked++ }, nil
+	}
+
+	acme := acmeSettings("https://ca.invalid/directory", "127.0.0.1:18082")
+	acme.Domains = []string{"shared.example.org"}
+	p, err := New(Options{Dir: t.TempDir(), Cache: cache, Lock: lock}, Settings{ACME: acme})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.state.Load().issuePending(context.Background())
+	if locked != 1 || unlocked != 1 {
+		t.Fatalf("lock taken %d times, released %d times", locked, unlocked)
+	}
+
+	failing := func(context.Context) (func(), error) { return nil, errors.New("no quorum") }
+	p, err = New(Options{Dir: t.TempDir(), Cache: memoryCache{}, Lock: failing}, Settings{ACME: acme})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.state.Load().issuePending(context.Background())
+	if _, failed := p.state.Load().failures.Load("shared.example.org"); failed {
+		t.Fatal("issuance ran without the lock")
+	}
+}

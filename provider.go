@@ -32,6 +32,7 @@ const defaultRetryInterval = 15 * time.Minute
 type Options struct {
 	Dir           string
 	Cache         autocert.Cache
+	Lock          func(context.Context) (func(), error)
 	FallbackCert  string
 	FallbackKey   string
 	HTTPSAddr     string
@@ -169,6 +170,12 @@ func (p *Provider) Renew(domain string) error {
 	}
 
 	defer p.renewing.Store(false)
+	unlock, err := s.lock(context.Background())
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
 	p.journal.info(domain, "renewal requested")
 	manager, err := newManager(freshCache{Cache: s.manager.Cache, domain: domain}, s.settings.ACME, p.journal)
 	if err != nil {
@@ -352,6 +359,14 @@ func (s *state) start(parent context.Context) {
 	go s.run(ctx)
 }
 
+func (s *state) lock(ctx context.Context) (func(), error) {
+	if s.options.Lock == nil {
+		return func() {}, nil
+	}
+
+	return s.options.Lock(ctx)
+}
+
 func (s *state) stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -375,7 +390,7 @@ func (s *state) run(ctx context.Context) {
 			s.journal.error("", err.Error()+"; retrying later")
 		} else {
 			s.listen.Store(nil)
-			s.issuePending()
+			s.issuePending(ctx)
 		}
 
 		select {
@@ -411,7 +426,14 @@ func serve(server *http.Server, listener net.Listener) {
 	}
 }
 
-func (s *state) issuePending() {
+func (s *state) issuePending(ctx context.Context) {
+	unlock, err := s.lock(ctx)
+	if err != nil {
+		s.journal.error("", "acme lock: "+err.Error()+"; retrying later")
+		return
+	}
+
+	defer unlock()
 	for _, domain := range s.domains {
 		if expires, ready := s.ready.Load(domain); ready && time.Now().Before(expires.(time.Time)) {
 			continue
