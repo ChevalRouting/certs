@@ -631,3 +631,55 @@ func waitFor(t *testing.T, condition func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+type memoryCache map[string][]byte
+
+func (c memoryCache) Get(_ context.Context, key string) ([]byte, error) {
+	if data, ok := c[key]; ok {
+		return data, nil
+	}
+
+	return nil, autocert.ErrCacheMiss
+}
+
+func (c memoryCache) Put(_ context.Context, key string, data []byte) error {
+	c[key] = data
+	return nil
+}
+
+func (c memoryCache) Delete(_ context.Context, key string) error {
+	delete(c, key)
+	return nil
+}
+
+func TestSharedCacheServesCertificatesIssuedElsewhere(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "issued.crt"), filepath.Join(dir, "issued.key")
+	if err := EnsureSelfSigned(certPath, keyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	certPEM, _ := os.ReadFile(certPath)
+	keyPEM, _ := os.ReadFile(keyPath)
+	cache := memoryCache{"shared.example.org": append(keyPEM, certPEM...)}
+	acme := acmeSettings("https://ca.invalid/directory", "127.0.0.1:18081")
+	acme.Domains = []string{"shared.example.org"}
+	p, err := New(Options{Dir: t.TempDir(), Cache: cache}, Settings{ACME: acme})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := p.state.Load()
+	if !s.issued("shared.example.org") {
+		t.Fatal("a certificate in the shared cache is not seen as issued")
+	}
+
+	if _, err := os.Stat(filepath.Join(s.cacheDir, "shared.example.org")); !os.IsNotExist(err) {
+		t.Fatal("the shared cache wrote to the local cache directory")
+	}
+
+	status := p.Status()
+	if len(status.Certificates) < 2 || !status.Certificates[1].Ready {
+		t.Fatalf("status does not report the shared certificate: %+v", status.Certificates)
+	}
+}

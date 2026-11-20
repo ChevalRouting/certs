@@ -173,12 +173,16 @@ func pemMode(data []byte) (os.FileMode, error) {
 }
 
 func inspect(name, source, path string) Certificate {
-	cert := Certificate{Name: name, Source: source}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return cert
+		return Certificate{Name: name, Source: source}
 	}
 
+	return inspectPEM(name, source, data)
+}
+
+func inspectPEM(name, source string, data []byte) Certificate {
+	cert := Certificate{Name: name, Source: source}
 	for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
 		if block.Type != "CERTIFICATE" {
 			continue

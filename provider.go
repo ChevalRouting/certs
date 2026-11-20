@@ -31,6 +31,7 @@ const defaultRetryInterval = 15 * time.Minute
 
 type Options struct {
 	Dir           string
+	Cache         autocert.Cache
 	FallbackCert  string
 	FallbackKey   string
 	HTTPSAddr     string
@@ -220,7 +221,12 @@ func newState(options Options, settings Settings, j *journal, conns *connections
 	}
 
 	s.cacheDir = acmeCacheDir(options.Dir, settings.ACME.DirectoryURL())
-	manager, err := newManager(autocert.DirCache(s.cacheDir), settings.ACME, j)
+	var cache autocert.Cache = autocert.DirCache(s.cacheDir)
+	if options.Cache != nil {
+		cache = options.Cache
+	}
+
+	manager, err := newManager(cache, settings.ACME, j)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +313,16 @@ func (s *state) issued(domain string) bool {
 		return time.Now().Before(expires.(time.Time))
 	}
 
-	return s.manager != nil && slices.Contains(s.domains, domain) && inspect(domain, "acme", filepath.Join(s.cacheDir, domain)).Ready
+	return s.manager != nil && slices.Contains(s.domains, domain) && s.inspectACME(domain).Ready
+}
+
+func (s *state) inspectACME(domain string) Certificate {
+	data, err := s.manager.Cache.Get(context.Background(), domain)
+	if err != nil {
+		return Certificate{Name: domain, Source: "acme"}
+	}
+
+	return inspectPEM(domain, "acme", data)
 }
 
 func (s *state) markReady(domain string, notAfter time.Time) {
@@ -488,7 +503,7 @@ func (p *Provider) Status() Status {
 	}
 
 	for _, domain := range s.domains {
-		cert := inspect(domain, "acme", filepath.Join(s.cacheDir, domain))
+		cert := s.inspectACME(domain)
 		if failure, found := s.failures.Load(domain); found {
 			cert.Error = failure.(string)
 		}
