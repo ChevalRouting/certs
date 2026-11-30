@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -721,5 +722,51 @@ func TestIssuanceHoldsTheLock(t *testing.T) {
 	p.state.Load().issuePending(context.Background())
 	if _, failed := p.state.Load().failures.Load("shared.example.org"); failed {
 		t.Fatal("issuance ran without the lock")
+	}
+}
+
+func TestDialControlReachesTheDirectory(t *testing.T) {
+	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"newNonce":"x","newAccount":"x","newOrder":"x"}`)
+	}))
+	defer directory.Close()
+
+	var dialed atomic.Value
+	settings := acmeSettings(directory.URL, freeAddr(t))
+	settings.DialControl = func(network, address string, _ syscall.RawConn) error {
+		dialed.Store(address)
+		return nil
+	}
+
+	manager, err := newManager(autocert.DirCache(t.TempDir()), settings, &journal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := manager.Client.Discover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if address, _ := dialed.Load().(string); address != strings.TrimPrefix(directory.URL, "http://") {
+		t.Fatalf("dial control saw %q, want the directory address", address)
+	}
+}
+
+func TestFailingChallengeControlClosesEveryListener(t *testing.T) {
+	addr := freeAddr(t)
+	settings := acmeSettings("https://ca.invalid/directory", addr)
+	settings.ChallengeControls = []Control{func(string, string, syscall.RawConn) error { return errors.New("no such vrf") }}
+	p, err := New(Options{Dir: t.TempDir()}, Settings{ACME: settings})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.Start(ctx)
+	waitFor(t, func() bool { return strings.Contains(p.Status().Error, "no such vrf") })
+	if dialable(addr) {
+		t.Fatal("the default listener must close when an extra challenge listener cannot open")
 	}
 }

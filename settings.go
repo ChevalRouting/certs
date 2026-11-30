@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const LetsEncryptDirectory = "https://acme-v02.api.letsencrypt.org/directory"
@@ -22,14 +23,18 @@ type Settings struct {
 	ACME     *ACME
 }
 
+type Control func(network, address string, conn syscall.RawConn) error
+
 type ACME struct {
-	Directory     string
-	Email         string
-	Domains       []string
-	ChallengeAddr string
-	CAFile        string
-	EABKID        string
-	EABKey        string
+	Directory         string
+	Email             string
+	Domains           []string
+	ChallengeAddr     string
+	CAFile            string
+	EABKID            string
+	EABKey            string
+	DialControl       Control
+	ChallengeControls []Control
 }
 
 func (s Settings) Mode() string {

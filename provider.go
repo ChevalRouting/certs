@@ -258,6 +258,11 @@ func newManager(cache autocert.Cache, settings *ACME, j *journal) (*autocert.Man
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
 
+	if settings.DialControl != nil {
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: settings.DialControl}
+		transport.DialContext = dialer.DialContext
+	}
+
 	manager := &autocert.Manager{
 		Prompt:     autocert.AcceptTOS,
 		Cache:      cache,
@@ -409,15 +414,41 @@ func (s *state) serveChallenges(ctx context.Context) error {
 	}
 
 	addr := s.settings.ACME.ListenAddr()
-	listener, err := net.Listen("tcp", addr)
+	listeners, err := listenChallenges(ctx, addr, s.settings.ACME.ChallengeControls)
 	if err != nil {
-		return fmt.Errorf("listen for acme http-01 on %s: %w", addr, err)
+		return err
 	}
 
 	handler := challengeLog{journal: s.journal, next: s.manager.HTTPHandler(httpsRedirect(s.options.HTTPSAddr))}
 	s.server = &http.Server{Handler: withoutPort{next: handler}, ReadHeaderTimeout: 10 * time.Second}
-	go serve(s.server, listener)
+	for _, listener := range listeners {
+		go serve(s.server, listener)
+	}
+
 	return nil
+}
+
+func listenChallenges(ctx context.Context, addr string, controls []Control) ([]net.Listener, error) {
+	configs := []net.ListenConfig{{}}
+	for _, control := range controls {
+		configs = append(configs, net.ListenConfig{Control: control})
+	}
+
+	listeners := make([]net.Listener, 0, len(configs))
+	for _, config := range configs {
+		listener, err := config.Listen(ctx, "tcp", addr)
+		if err != nil {
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+
+			return nil, fmt.Errorf("listen for acme http-01 on %s: %w", addr, err)
+		}
+
+		listeners = append(listeners, listener)
+	}
+
+	return listeners, nil
 }
 
 func serve(server *http.Server, listener net.Listener) {
